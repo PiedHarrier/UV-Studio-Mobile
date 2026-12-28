@@ -24,6 +24,8 @@ final class Radio {
     static final int READ_EEPROM_RESP = 0x051C;
     static final int WRITE_EEPROM = 0x051D;
     static final int WRITE_EEPROM_RESP = 0x051E;
+    static final int RXJA_INFO = 0x0748;
+    static final int RXJA_INFO_RESP = 0x0749;
     static final int NOTIFY_BL_VER = 0x0530;
     static final int REBOOT = 0x05DD;
 
@@ -46,6 +48,8 @@ final class Radio {
     static final int APP_WRITE_RESP = 0x0735;
     static final int APP_VALIDATE = 0x0736;
     static final int APP_VALIDATE_RESP = 0x0737;
+    static final int APP_READ = 0x0760;
+    static final int APP_READ_RESP = 0x0761;
 
     static final int FLASH_READ = 0x0738;
     static final int FLASH_READ_RESP = 0x0739;
@@ -248,7 +252,7 @@ final class Radio {
             UvProtocol.putU32(payload, 4, ts & 0xFFFFFFFFL);
             System.arraycopy(data, done, payload, 8, length);
 
-            long deadline = SystemClock.elapsedRealtime() + CHUNK_TIMEOUT;
+            long deadline = SystemClock.elapsedRealtime() + 8000L; // RxJa/F4HWN may erase a 4 KiB sector before acknowledging
             boolean ok = false;
             while (SystemClock.elapsedRealtime() < deadline && !ok) {
                 UvProtocol.Packet reply = cmd(WRITE_EEPROM, payload, 1000, WRITE_EEPROM_RESP);
@@ -257,6 +261,219 @@ final class Radio {
             }
             if (!ok) throw new IOException(String.format("Write timeout at 0x%04X", offset + done));
         }
+    }
+
+    /* ===================================================================== */
+    /*  RxJa memory-channel protocol                                          */
+    /* ===================================================================== */
+
+    static final int RXJA_MEMORY_SIZE = 0x886E;
+    static final int RXJA_MEMORY_CHUNK = 128;
+    static final int RXJA_MEMORY_WRITE_TIMEOUT = 8000;
+
+    static final class RxJaInfo {
+        final int flags;
+        final String version;
+        RxJaInfo(int flags, String version) { this.flags = flags; this.version = version; }
+        boolean hasShiftJisNames() { return (flags & 1) != 0; }
+        boolean hasJapaneseData() { return (flags & 2) != 0; }
+        boolean hasFmStations() { return (flags & 4) != 0; }
+    }
+
+    /** RxJa v1.1.0+: reports Shift_JIS channel-name and Japanese-table support. */
+    RxJaInfo rxjaInfo(int timeoutMs) throws IOException {
+        UvProtocol.Packet reply = link.request(RXJA_INFO, new byte[0], timeoutMs, RXJA_INFO_RESP);
+        if (reply == null || reply.dataLength < 4 || reply.data.length < 4) return null;
+        int flags = reply.data[0] & 0xff;
+        int n = Math.min(16, Math.max(0, reply.data.length - 4));
+        String version = ascii(reply.data, 4, n);
+        return new RxJaInfo(flags, version);
+    }
+
+    /** RxJa 3.0.0 moved the Japanese data out of the app pool (ui/ja.h). */
+    static final int RXJA_JA_SPLIT_SIZE = 0x28000;
+
+    static boolean rxjaSplitData(RxJaInfo info) {
+        if (info == null) return false;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)\\.\\d+").matcher(info.version);
+        return m.find() && Integer.parseInt(m.group(1)) >= 3;
+    }
+
+    /**
+     * Refuses app writes that could hit Japanese data. Stock RxJa keeps it at
+     * 0x122000, inside the app area; only 3.0.0+ with the app pool is clear of it.
+     */
+    void requireAppSafe(boolean pool) throws IOException {
+        RxJaInfo info = rxjaInfo(1000);
+        if (info != null && !(pool && rxjaSplitData(info))) {
+            throw new IOException("This RxJa firmware cannot take apps: its Japanese data overlaps "
+                    + "the app area. An RxJa 3.0.0 overlay build is required.");
+        }
+    }
+
+    /* RxJa Japanese resource image protocol (tools/ja/upload.py, web/js/rxja.js). */
+    static final int RXJA_JA_WRITE = 0x0744, RXJA_JA_WRITE_RESP = 0x0745;
+    static final int RXJA_JA_READ = 0x0746, RXJA_JA_READ_RESP = 0x0747;
+    static final int RXJA_JA_FLASH_BASE = 0x122000;
+    static final int RXJA_JA_REGION_SIZE = 0x2A000;
+    static final int RXJA_JA_CHUNK = 128;
+    static final int RXJA_JA_VERSION = 3;
+    static final byte[] RXJA_JA_MAGIC = new byte[] {'J','F','0','3'};
+
+    /** Latches the RxJa transfer timestamp using the same 0x0514 hello as upload.py. */
+    String rxjaJapaneseHello(int timeoutMs) throws IOException {
+        ts = (int) (System.currentTimeMillis() / 1000L);
+        byte[] payload = new byte[4];
+        UvProtocol.putU32(payload, 0, ts & 0xffffffffL);
+        UvProtocol.Packet reply = link.request(DEV_INFO, payload, timeoutMs, DEV_INFO_RESP);
+        if (reply == null) throw new IOException("RxJa hello failed (is RxJa firmware running?)");
+        return ascii(reply.data, 0, Math.min(32, reply.dataLength));
+    }
+
+    private void rxjaJapaneseWriteChunk(int offset, byte[] bytes) throws IOException {
+        byte[] payload = new byte[10 + bytes.length];
+        UvProtocol.putU32(payload, 0, offset & 0xffffffffL);
+        UvProtocol.putU16(payload, 4, bytes.length);
+        UvProtocol.putU32(payload, 6, ts & 0xffffffffL);
+        System.arraycopy(bytes, 0, payload, 10, bytes.length);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            UvProtocol.Packet reply = link.request(RXJA_JA_WRITE, payload, 3000, RXJA_JA_WRITE_RESP);
+            if (reply == null || reply.dataLength < 5 || reply.data.length < 5) continue;
+            long echoed = UvProtocol.u32(reply.data, 0) & 0xffffffffL;
+            int status = reply.data[4] & 0xff;
+            if (echoed != (offset & 0xffffffffL)) continue;
+            if (status != 0) throw new IOException("Japanese resource write status " + status + " at 0x" + Integer.toHexString(offset));
+            return;
+        }
+        throw new IOException("Japanese resource write timeout at offset 0x" + Integer.toHexString(offset));
+    }
+
+    private byte[] rxjaJapaneseReadChunk(int offset, int length) throws IOException {
+        byte[] payload = new byte[6];
+        UvProtocol.putU32(payload, 0, offset & 0xffffffffL);
+        UvProtocol.putU16(payload, 4, length);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            UvProtocol.Packet reply = link.request(RXJA_JA_READ, payload, 2500, RXJA_JA_READ_RESP);
+            if (reply == null || reply.dataLength < 7 || reply.data.length < 8) continue;
+            long echoed = UvProtocol.u32(reply.data, 0) & 0xffffffffL;
+            int count = UvProtocol.u16(reply.data, 4);
+            int status = reply.data[6] & 0xff;
+            if (echoed != (offset & 0xffffffffL) || count != length) continue;
+            if (status != 0) throw new IOException("Japanese resource read status " + status + " at offset 0x" + Integer.toHexString(offset));
+            if (reply.data.length < 8 + length) throw new IOException("Short Japanese resource read at offset 0x" + Integer.toHexString(offset));
+            byte[] out = new byte[length];
+            System.arraycopy(reply.data, 8, out, 0, length);
+            return out;
+        }
+        throw new IOException("Japanese resource read timeout at offset 0x" + Integer.toHexString(offset));
+    }
+
+    /** Writes JF03 last, then reads back and compares every byte, as RxJa Tools does. */
+    void uploadRxJaJapaneseData(byte[] image, Worker.Progress progress) throws IOException {
+        if (image == null || image.length < 8 || image.length > RXJA_JA_REGION_SIZE
+                || image[0] != 'J' || image[1] != 'F' || image[2] != '0' || image[3] != '3'
+                || UvProtocol.u16(image, 6) != RXJA_JA_VERSION)
+            throw new IOException("Invalid ja_res.bin (requires JF03 format version 3, max 0x2A000 bytes)");
+        if (image.length > RXJA_JA_SPLIT_SIZE && rxjaSplitData(rxjaInfo(1000))) {
+            throw new IOException("This ja_res.bin is too large for RxJa 3.0.0 (max 0x28000 bytes)");
+        }
+        byte[] blankMagic = new byte[] {(byte)0xff,(byte)0xff,(byte)0xff,(byte)0xff};
+        rxjaJapaneseWriteChunk(0, blankMagic);
+        int bodyLength = image.length - 4;
+        for (int done = 0; done < bodyLength; done += RXJA_JA_CHUNK) {
+            if (progress != null && progress.isCancelled()) throw new IOException("Cancelled");
+            int n = Math.min(RXJA_JA_CHUNK, bodyLength - done);
+            byte[] chunk = new byte[n];
+            System.arraycopy(image, 4 + done, chunk, 0, n);
+            rxjaJapaneseWriteChunk(4 + done, chunk);
+            if (progress != null) progress.publish((done + n) * 45 / Math.max(1, bodyLength), "Writing Japanese data " + (done+n) + "/" + bodyLength);
+        }
+        rxjaJapaneseWriteChunk(0, RXJA_JA_MAGIC);
+        for (int done = 0; done < image.length; done += RXJA_JA_CHUNK) {
+            if (progress != null && progress.isCancelled()) throw new IOException("Cancelled during verification");
+            int n = Math.min(RXJA_JA_CHUNK, image.length - done);
+            byte[] got = rxjaJapaneseReadChunk(done, n);
+            for (int i = 0; i < n; i++) if (got[i] != image[done+i])
+                throw new IOException("Japanese data verification failed at offset 0x" + Integer.toHexString(done+i));
+            if (progress != null) progress.publish(45 + (done+n) * 55 / image.length, "Verifying Japanese data " + (done+n) + "/" + image.length);
+        }
+    }
+
+    /** Reads the complete RxJa channel image (0x0000..0x886D). */
+    byte[] readRxJaMemory(Worker.Progress progress) throws IOException {
+        return readRxJaMemoryRange(0, RXJA_MEMORY_SIZE, progress);
+    }
+
+    byte[] readRxJaMemoryRange(int offset, int length, Worker.Progress progress) throws IOException {
+        if (offset < 0 || length < 1 || offset + length > RXJA_MEMORY_SIZE)
+            throw new IOException("RxJa memory read is out of range");
+        byte[] image = new byte[length];
+        for (int done = 0; done < length; done += RXJA_MEMORY_CHUNK) {
+            if (progress != null && progress.isCancelled()) throw new IOException("Cancelled");
+            int chunkLength = Math.min(RXJA_MEMORY_CHUNK, length - done);
+            byte[] part = readRxJaMemoryChunk(offset + done, chunkLength);
+            System.arraycopy(part, 0, image, done, chunkLength);
+            if (progress != null) progress.publish((done + chunkLength) * 100 / length,
+                    String.format("Reading memory 0x%04X–0x%04X", offset + done, offset + done + chunkLength - 1));
+        }
+        return image;
+    }
+
+    private byte[] readRxJaMemoryChunk(int offset, int length) throws IOException {
+        if (length < 1 || length > RXJA_MEMORY_CHUNK) throw new IOException("Invalid RxJa read length");
+        byte[] payload = new byte[8];
+        UvProtocol.putU16(payload, 0, offset);
+        payload[2] = (byte) length;
+        payload[3] = 0;
+        UvProtocol.putU32(payload, 4, ts & 0xffffffffL);
+        long deadline = SystemClock.elapsedRealtime() + CHUNK_TIMEOUT * 2L;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            UvProtocol.Packet reply = link.request(READ_EEPROM, payload, 1200, READ_EEPROM_RESP);
+            if (reply == null || reply.data.length < 4) continue;
+            if (UvProtocol.u16(reply.data, 0) != offset || (reply.data[2] & 0xff) != length) continue;
+            if (reply.data.length < 4 + length) throw new IOException("Short EEPROM read at " + hexAddress(offset));
+            byte[] out = new byte[length];
+            System.arraycopy(reply.data, 4, out, 0, length);
+            return out;
+        }
+        throw new IOException("RxJa memory read timeout at " + hexAddress(offset));
+    }
+
+    /** Writes ranges whose lengths are multiples of 8 bytes, split into 128-byte packets. */
+    void writeRxJaMemory(int offset, byte[] data, Worker.Progress progress) throws IOException {
+        if (data == null || data.length == 0 || (data.length & 7) != 0
+                || offset < 0 || offset + data.length > RXJA_MEMORY_SIZE)
+            throw new IOException("RxJa writes must be in-range and have lengths divisible by 8 bytes");
+        for (int done = 0; done < data.length; done += RXJA_MEMORY_CHUNK) {
+            if (progress != null && progress.isCancelled()) throw new IOException("Cancelled");
+            int length = Math.min(RXJA_MEMORY_CHUNK, data.length - done);
+            if ((length & 7) != 0) throw new IOException("RxJa write chunk is not 8-byte aligned");
+            int address = offset + done;
+            byte[] payload = new byte[8 + length];
+            UvProtocol.putU16(payload, 0, address);
+            payload[2] = (byte) length;
+            payload[3] = 1; // allow-password flag, same as RxJa Tools
+            UvProtocol.putU32(payload, 4, ts & 0xffffffffL);
+            System.arraycopy(data, done, payload, 8, length);
+
+            long deadline = SystemClock.elapsedRealtime() + RXJA_MEMORY_WRITE_TIMEOUT;
+            boolean written = false;
+            while (SystemClock.elapsedRealtime() < deadline && !written) {
+                UvProtocol.Packet reply = link.request(WRITE_EEPROM, payload, 1500, WRITE_EEPROM_RESP);
+                if (reply == null || reply.data.length < 5) continue;
+                if (UvProtocol.u16(reply.data, 0) != address) continue;
+                int status = reply.data[4] & 0xff;
+                if (status != 0) throw new IOException("RxJa memory write at " + hexAddress(address) + ": status " + status);
+                written = true;
+            }
+            if (!written) throw new IOException("RxJa memory write timeout at " + hexAddress(address));
+            if (progress != null) progress.publish((done + length) * 100 / data.length,
+                    String.format("Writing memory 0x%04X", address));
+        }
+    }
+
+    private static String hexAddress(int address) {
+        return String.format("0x%04X", address);
     }
 
     byte[] readCalibration(String firmware, Worker.Progress progress) throws IOException {
@@ -747,6 +964,20 @@ final class Radio {
         if ((reply.data[1] & 0xFF) != 0) throw new IOException("App erase error " + (reply.data[1] & 0xFF));
     }
 
+    /** Pool delete, as UV Studio does it: the whole header page, settings included. */
+    void appDelete(int slot, boolean pool) throws IOException {
+        if (!pool) {
+            appErase(slot);
+            return;
+        }
+        byte[] payload = new byte[6];
+        payload[0] = (byte) slot;
+        payload[1] = 1;
+        UvProtocol.putU32(payload, 2, ts & 0xFFFFFFFFL);
+        UvProtocol.Packet reply = cmd(APP_ERASE, payload, 30000, APP_ERASE_RESP);
+        if (reply == null || reply.data[1] != 0) throw new IOException("App delete failed");
+    }
+
     void appWrite(int slot, int offset, byte[] chunk) throws IOException {
         byte[] payload = new byte[12 + chunk.length];
         payload[0] = (byte) slot;
@@ -769,6 +1000,90 @@ final class Radio {
         return reply.data[1] & 0xFF;
     }
 
+    /**
+     * The last pool slot exists only on a pool firmware; fixed-slot firmware
+     * answers APP_ERR_SLOT (1). No answer twice leaves the layout unknown.
+     */
+    boolean appPoolProbe() throws IOException {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                return appInfo(AppPool.SLOTS - 1, 1500).status != 1;
+            } catch (IOException e) {
+                sleep(150);
+            }
+        }
+        throw new IOException("Could not detect the app storage layout; nothing was written");
+    }
+
+    private byte[] appRead(int slot, int offset, int length) throws IOException {
+        byte[] payload = new byte[12];
+        payload[0] = (byte) slot;
+        UvProtocol.putU32(payload, 2, offset);
+        UvProtocol.putU16(payload, 6, length);
+        UvProtocol.putU32(payload, 8, ts & 0xFFFFFFFFL);
+        UvProtocol.Packet reply = retry(APP_READ, payload, 3000, APP_READ_RESP, 3);
+        if (reply == null || reply.data.length < 8 + length || (reply.data[0] & 0xFF) != slot
+                || reply.data[1] != 0 || UvProtocol.u16(reply.data, 2) != length
+                || UvProtocol.u32(reply.data, 4) != offset) {
+            throw new IOException("App read failed, slot " + (slot + 1));
+        }
+        byte[] out = new byte[length];
+        System.arraycopy(reply.data, 8, out, 0, length);
+        return out;
+    }
+
+    /** Pages listed by an installed pool app, or null when its map is invalid. */
+    int[] appPoolMap(int slot) throws IOException {
+        byte[] map = new byte[4 + 2 * AppPool.MAP_MAX];
+        for (int offset = 0; offset < map.length; offset += FLASH_CHUNK) {
+            int length = Math.min(FLASH_CHUNK, map.length - offset);
+            System.arraycopy(appRead(slot, AppPool.MAP_OFFSET + offset, length), 0, map, offset, length);
+        }
+        return AppPool.parseMap(map, slot);
+    }
+
+    private void appErasePages(int slot) throws IOException {
+        byte[] payload = new byte[6];
+        payload[0] = (byte) slot;
+        payload[1] = 2; /* erase the pages the slot's map lists */
+        UvProtocol.putU32(payload, 2, ts & 0xFFFFFFFFL);
+        UvProtocol.Packet reply = cmd(APP_ERASE, payload, 30000, APP_ERASE_RESP);
+        if (reply == null) throw new IOException("App page erase timeout");
+        if ((reply.data[1] & 0xFF) != 0) throw new IOException("App page erase error " + (reply.data[1] & 0xFF));
+    }
+
+    private void appWritePart(int slot, int base, byte[] data, int from, int to) throws IOException {
+        for (int offset = from; offset < to; offset += FLASH_CHUNK) {
+            byte[] chunk = new byte[Math.min(FLASH_CHUNK, to - offset)];
+            System.arraycopy(data, offset, chunk, 0, chunk.length);
+            appWrite(slot, base + offset - from, chunk);
+        }
+    }
+
+    /** Pool install: header page, map, listed pages, code and assets, header last. */
+    void installPoolApp(int slot, int[] pages, byte[] app, Worker.Progress progress) throws IOException {
+        int codeSize = UvProtocol.u32(app, 8);
+        int codeEnd = APP_HDR_SIZE + codeSize;
+        int assetSplit = Math.min(app.length, codeEnd + APP_ASSET_MAX);
+
+        appErase(slot);
+        byte[] map = AppPool.mapBytes(pages);
+        appWritePart(slot, AppPool.MAP_OFFSET, map, 0, map.length);
+        appErasePages(slot);
+        if (progress != null) progress.publish(10, "Code");
+        appWritePart(slot, APP_IMG_OFFSET, app, APP_HDR_SIZE, codeEnd);
+        if (progress != null) progress.publish(60, "Assets");
+        appWritePart(slot, APP_ASSET_OFFSET, app, codeEnd, assetSplit);
+        appWritePart(slot, (1 + AppPool.sectors(codeSize)) * AppPool.PAGE, app, assetSplit, app.length);
+        appWritePart(slot, 0, app, 0, APP_HDR_SIZE);
+
+        int status = appValidate(slot);
+        if (status != 0 && status != 3 && status != 9) {
+            throw new IOException("App validation failed (code " + status + ")");
+        }
+        if (progress != null) progress.publish(100, "App installed");
+    }
+
     /** Installs a .app image (64-byte FAP1 header + code + assets) into a slot. */
     void installApp(int slot, byte[] app, Worker.Progress progress) throws IOException {
         if (app.length < APP_HDR_SIZE) throw new IOException("App file too short");
@@ -780,6 +1095,7 @@ final class Radio {
         if (codeSize == 0 || codeEnd > app.length) throw new IOException("App file is truncated");
         int assetsLength = app.length - codeEnd;
         if (assetsLength != assetSize) throw new IOException("App asset size mismatch");
+        if (UvProtocol.u16(app, 4) != 1) throw new IOException("This app needs a firmware with the app pool (UV Studio v4.0.0)");
         if (codeSize > APP_CODE_MAX) throw new IOException("App code larger than 4 KiB");
         if (assetsLength > APP_ASSET_MAX) throw new IOException("App assets larger than 3.75 KiB");
 

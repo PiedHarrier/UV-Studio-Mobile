@@ -29,6 +29,7 @@ final class AppsScreen extends ToolScreen {
     private int updateCount = 0;
     private boolean catalogChecked = false;
     private boolean catalogDone = false;
+    private boolean pool = false;
     private String officialError = null;
     private String communityError = null;
 
@@ -91,15 +92,20 @@ final class AppsScreen extends ToolScreen {
         withRadio("apps-refresh", progress -> {
             Radio.sleep(300);
             String name = app.radio.deviceInfo(1500);
-            int slots = Radio.appSlotCount(name);
-            progress.publish(5, "Probing overlay app support…");
+                        progress.publish(5, "Probing overlay app support…");
+            /* Ask the radio before anything else: the layout decides every write. */
+            boolean poolFound = false;
             Radio.AppInfo first;
             try {
                 first = app.radio.appInfo(0, 1200);
             } catch (Exception e) {
                 throw new Exception("This firmware does not answer the app commands "
-                        + "(overlay apps need a Fusion build).");
+                        + "(overlay apps need a Fusion or RxJa 3.0.0 overlay build).");
             }
+
+            poolFound = app.radio.appPoolProbe();
+            app.radio.requireAppSafe(poolFound);
+            int slots = poolFound ? AppPool.SLOTS : Radio.appSlotCount(name);
 
             List<Radio.AppInfo> found = new ArrayList<>();
             found.add(checkCompat(first));
@@ -110,12 +116,17 @@ final class AppsScreen extends ToolScreen {
                 } catch (Exception e) {
                     Radio.AppInfo bad = new Radio.AppInfo();
                     bad.slot = slot;
-                    bad.status = 6;
+                    bad.status = -1; /* unreadable: occupancy unknown */
                     found.add(bad);
                 }
             }
             firmware = name;
             slotCount = slots;
+            pool = poolFound;
+            Catalog.appPool = poolFound;
+            /* The catalog variants depend on the layout. */
+            catalogChecked = false;
+            remote.clear();
             return found;
         }, (value, error) -> {
             if (error != null) return;
@@ -151,6 +162,7 @@ final class AppsScreen extends ToolScreen {
 
         summary.setText(firmware + " · " + installed + " app" + (installed == 1 ? "" : "s")
                 + " installed · " + apps.size() + " slots scanned"
+                + (pool ? " · app pool" : "")
                 + (updateCount > 0 ? " · " + updateCount + " update"
                         + (updateCount == 1 ? "" : "s") + " available" : "")
                 + ((officialError != null || communityError != null) ? " · catalog partial" : ""));
@@ -158,7 +170,7 @@ final class AppsScreen extends ToolScreen {
         listBox.removeAllViews();
         boolean any = false;
         for (Radio.AppInfo info : apps) {
-            if (info.status == 2 || info.status == 6 || info.status == 7) continue;
+            if (info.status == 2 || info.status == 6 || info.status == 7 || info.status == -1) continue;
             any = true;
 
             LinearLayout row = Ui.row(app);
@@ -585,9 +597,10 @@ final class AppsScreen extends ToolScreen {
 
     private void confirmInstall(int slot, String name, byte[] bytes) {
         new AlertDialog.Builder(app)
-                .setTitle("Install into slot " + (slot + 1) + "?")
+                .setTitle(pool ? "Install app?" : "Install into slot " + (slot + 1) + "?")
                 .setMessage(name + ", " + bytes.length + " bytes.\n\n"
-                        + "The slot is erased, the code and assets are written, then validated.")
+                        + (pool ? "Free pages are chosen automatically; an app with the same name is replaced."
+                        : "The slot is erased, the code and assets are written, then validated."))
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Install", (dialog, which) -> doInstall(slot, bytes))
                 .show();
@@ -597,13 +610,74 @@ final class AppsScreen extends ToolScreen {
         withRadio("app-install", progress -> {
             Radio.sleep(500);
             app.radio.deviceInfo(1500);
-            app.radio.installApp(slot, bytes, progress);
-            return true;
+            if (app.radio.appPoolProbe() != pool) throw new Exception("App layout changed. Read apps again.");
+            app.radio.requireAppSafe(pool);
+            if (!pool) {
+                app.radio.installApp(slot, bytes, progress);
+                return slot;
+            }
+            return installIntoPool(bytes, progress);
         }, (value, error) -> {
             if (error != null) return;
-            finishProgress("App installed in slot " + (slot + 1), Ui.OK);
+            finishProgress("App installed in slot " + (value + 1), Ui.OK);
             refresh();
         });
+    }
+
+    /** Picks the slot and pages from a fresh scan, then writes. Worker thread. */
+    private int installIntoPool(byte[] file, Worker.Progress progress) throws Exception {
+        if (file.length < Radio.APP_HDR_SIZE || UvProtocol.u32(file, 0) != Radio.APP_MAGIC) {
+            throw new Exception("Not a FAP1 app file");
+        }
+        byte[] image = AppPool.toPoolImage(file);
+        if (image == null) throw new Exception("This paged app must be rebuilt for the app pool");
+        int codeSize = UvProtocol.u32(image, 8);
+        int assetSize = UvProtocol.u16(image, 60);
+        int flags = UvProtocol.u16(image, 18);
+        if (codeSize <= 0 || (long) Radio.APP_HDR_SIZE + codeSize + assetSize != image.length) {
+            throw new Exception("Bad app file");
+        }
+        if ((image[7] & 0xFF) > AppPool.API_LEVEL) throw new Exception("This app needs a newer firmware");
+        if (codeSize > Radio.APP_CODE_MAX && (flags & AppPool.FLAG_PAGED) == 0) {
+            throw new Exception("Large app without the paged flag");
+        }
+        int needed = AppPool.pagesNeeded(codeSize, assetSize, flags);
+        if (needed > AppPool.MAP_MAX) throw new Exception("App too large");
+
+        java.util.Set<Integer> taken = new java.util.HashSet<>();
+        List<Radio.AppInfo> found = new ArrayList<>();
+        java.util.Map<Integer, int[]> maps = new java.util.HashMap<>();
+        String name = key(Radio.ascii(image, 20, 16));
+        int same = -1;
+        for (int i = 0; i < AppPool.SLOTS; i++) {
+            progress.publish(i * 100 / AppPool.SLOTS, "Checking free space " + (i + 1));
+            Radio.AppInfo info = app.radio.appInfo(i, 1500);
+            found.add(info);
+            if (!info.installed() && !info.incompatible()) continue;
+            int[] map = app.radio.appPoolMap(i);
+            if (map == null) throw new Exception("Slot " + (i + 1) + " has an invalid page map. Delete it first.");
+            maps.put(i, map);
+            taken.add(i);
+            for (int page : map) taken.add(page);
+            if (same < 0 && key(info.name()).equals(name)) same = i;
+        }
+        int target = same;
+        if (target >= 0) {
+            taken.remove(target);
+            for (int page : maps.get(target)) taken.remove(page);
+        } else {
+            for (Radio.AppInfo info : found) {
+                if (info.status == 2 && !taken.contains(info.slot)) {
+                    target = info.slot;
+                    break;
+                }
+            }
+        }
+        if (target < 0) throw new Exception("No free app slot");
+        int[] pages = AppPool.choose(taken, target, needed);
+        if (pages == null) throw new Exception("Not enough free app memory");
+        app.radio.installPoolApp(target, pages, image, progress);
+        return target;
     }
 
     private void confirmDelete(int slot) {
@@ -619,7 +693,8 @@ final class AppsScreen extends ToolScreen {
         withRadio("app-delete", progress -> {
             Radio.sleep(400);
             app.radio.deviceInfo(1500);
-            app.radio.appErase(slot);
+            app.radio.requireAppSafe(pool);
+            app.radio.appDelete(slot, pool);
             return true;
         }, (value, error) -> {
             if (error != null) return;
@@ -641,11 +716,12 @@ final class AppsScreen extends ToolScreen {
         withRadio("app-delete-all", progress -> {
             Radio.sleep(400);
             app.radio.deviceInfo(1500);
+            app.radio.requireAppSafe(pool);
             List<Integer> slots = new ArrayList<>();
             for (Radio.AppInfo info : apps) if (info.installed()) slots.add(info.slot);
             for (int i = 0; i < slots.size(); i++) {
                 progress.publish((i + 1) * 100 / slots.size(), "Erasing " + (i + 1) + "/" + slots.size());
-                app.radio.appErase(slots.get(i));
+                app.radio.appDelete(slots.get(i), pool);
             }
             return slots.size();
         }, (value, error) -> {
@@ -656,6 +732,10 @@ final class AppsScreen extends ToolScreen {
     }
 
     private void confirmRenumber() {
+        if (pool) {
+            app.toast("Renumber is not supported with the app pool yet.");
+            return;
+        }
         if (apps.size() < 2) {
             app.toast("Nothing to renumber.");
             return;
@@ -675,6 +755,7 @@ final class AppsScreen extends ToolScreen {
         withRadio("app-renumber", progress -> {
             Radio.sleep(400);
             app.radio.deviceInfo(1500);
+            app.radio.requireAppSafe(pool);
 
             List<Integer> installed = new ArrayList<>();
             for (Radio.AppInfo info : snapshot) if (info.installed()) installed.add(info.slot);

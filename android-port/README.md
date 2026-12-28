@@ -1,4 +1,4 @@
-# UV Studio Mobile — source
+# RxJa Tools — source
 
 Native Android client for the Quansheng **UV-K1** and **UV-K5 V3** running the
 **F4HWN firmware**. The phone is the USB host and the radio enumerates as a CDC-ACM
@@ -37,7 +37,7 @@ No Gradle. The script drives the Android SDK command line tools directly
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Clean
 ```
 
-Run it from inside `android-port/`. Output: `apk/UV-Studio-Mobile-1.0.0.apk`.
+Run it from inside `android-port/`. Output: `apk/RxJa-Tools-1.0.0.apk`.
 
 First run needs the toolchain (JDK 17, platform 35, build-tools):
 

@@ -8,7 +8,7 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="true" />
 
     <application
-        android:label="UV Studio Mobile"
+        android:label="RxJa Tools"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.Material.NoActionBar"

@@ -121,7 +121,7 @@ public class MainActivity extends Activity {
         scroll.addView(column, Ui.matchWrap());
 
         LinearLayout header = Ui.row(this);
-        TextView logo = Ui.text(this, "UV STUDIO MOBILE", 24, Ui.ACCENT, true);
+        TextView logo = Ui.text(this, "RxJa Tools", 24, Ui.ACCENT, true);
         logo.setLetterSpacing(0.06f);
         header.addView(logo, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -136,6 +136,9 @@ public class MainActivity extends Activity {
 
         column.addView(Ui.label(this, "TOOLS"));
         column.addView(card("ic_live", "Live view", "Radio screen and keypad, in real time", "live"));
+        column.addView(card("ic_slots", "Memory channels", "Edit RxJa channels and import/export CHIRP CSV", "memory"));
+        column.addView(card("ic_info", "RxJa Japanese data", "Install ja_res.bin and verify the SPI resource image", "rxja-data"));
+        column.addView(card("ic_slots", "FM stations", "Edit 100 RxJa broadcast-FM presets", "fm-stations"));
         column.addView(card("ic_flash", "Flash firmware", "Write .bin images, then the assets", "flash"));
         column.addView(card("ic_slots", "Firmware slots", "Multiboot: write, rename, delete slots", "firmware-slots"));
         column.addView(card("ic_apps", "Install applications", "Install app from web or local", "apps"));
@@ -147,7 +150,6 @@ public class MainActivity extends Activity {
         column.addView(Ui.label(this, "STUDIO"));
         column.addView(card("ic_apps", "USB devices", "What Android actually sees on the cable", "usb-devices"));
         column.addView(card("ic_apps", "Device info", "Model, firmware, protocol version", "device-info"));
-        column.addView(card("ic_info", "About", "How this app talks to the radio", "about"));
 
         TextView legal = Ui.text(this,
                 "Radio work and app installation are only allowed on equipment you own. " +
@@ -232,9 +234,21 @@ public class MainActivity extends Activity {
         View content;
         String title;
         switch (route) {
+            case "memory":
+                title = "Memory channels";
+                content = new MemoryScreen(this, link).create();
+                break;
             case "live":
                 title = "Live view";
                 content = new LiveScreen(this, link).create();
+                break;
+            case "rxja-data":
+                title = "RxJa Japanese data";
+                content = new RxJaDataScreen(this, link).create();
+                break;
+            case "fm-stations":
+                title = "FM stations";
+                content = new FmStationsScreen(this, link).create();
                 break;
             case "flash":
                 title = "Flash firmware";
@@ -279,10 +293,11 @@ public class MainActivity extends Activity {
                 content = new DeviceInfoScreen(this, link).create();
                 break;
             case "about":
+                // About screen is disabled for this RxJa-specific build.
+                return;
             default:
-                title = "About";
-                content = new AboutScreen(this).create();
-                break;
+                // Ignore unknown routes instead of opening the About screen.
+                return;
         }
         push(title, content);
     }

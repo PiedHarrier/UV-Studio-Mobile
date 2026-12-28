@@ -21,6 +21,8 @@ final class FlashScreen extends ToolScreen {
 
     private TextView fileLabel;
     private FirmwarePackage pack;
+    private byte[] pairedJapaneseData;
+    private String selectedRxJaVersion;
 
     FlashScreen(MainActivity app, RadioLink link) {
         super(app, link, "Flash firmware",
@@ -64,6 +66,8 @@ final class FlashScreen extends ToolScreen {
         app.pickFile("application/octet-stream", new String[] {"application/octet-stream", "*/*"},
                 (name, bytes) -> {
                     if (bytes == null) return;
+                    pairedJapaneseData = null;
+                    selectedRxJaVersion = null;
                     pack = FirmwarePackage.parse(bytes);
                     if (pack.error != null) {
                         fileLabel.setTextColor(Ui.DANGER);
@@ -81,43 +85,86 @@ final class FlashScreen extends ToolScreen {
     /* ------------------------------ catalog ------------------------------- */
 
     private void openCatalog() {
-        runLocal("catalog", progress -> Catalog.firmware(), (value, error) -> {
-            if (error != null) {
-                app.toast("Catalog: " + error.getMessage());
-                return;
+        runLocal("catalog", progress -> {
+            List<Catalog.RxJaRelease> rxja = java.util.Collections.emptyList();
+            List<Catalog.Entry> upstream = java.util.Collections.emptyList();
+            String rxjaError = null, upstreamError = null;
+            try { rxja = Catalog.rxjaReleases(); } catch (Exception e) { rxjaError = e.getMessage(); }
+            try { upstream = Catalog.firmware(); } catch (Exception e) { upstreamError = e.getMessage(); }
+            return new Object[]{rxja, upstream, rxjaError, upstreamError};
+        }, (result, error) -> {
+            if (error != null) { app.toast("Catalog: " + error.getMessage()); return; }
+            @SuppressWarnings("unchecked") List<Catalog.RxJaRelease> rxja = (List<Catalog.RxJaRelease>) result[0];
+            @SuppressWarnings("unchecked") List<Catalog.Entry> upstream = (List<Catalog.Entry>) result[1];
+            if (rxja.isEmpty() && upstream.isEmpty()) {
+                app.toast("No firmware in the catalog. " + String.valueOf(result[2]) + " " + String.valueOf(result[3])); return;
             }
-            if (value.isEmpty()) {
-                app.toast("No firmware in the catalog.");
-                return;
-            }
-            String[] labels = new String[value.size()];
-            for (int i = 0; i < value.size(); i++) labels[i] = value.get(i).label();
-            new AlertDialog.Builder(app)
-                    .setTitle("Firmware catalog")
-                    .setItems(labels, (dialog, which) -> downloadFirmware(value.get(which)))
-                    .show();
+            String[] labels = new String[rxja.size() + upstream.size()];
+            for (int i=0; i<rxja.size(); i++) labels[i] = rxja.get(i).label();
+            for (int i=0; i<upstream.size(); i++) labels[rxja.size()+i] = upstream.get(i).label();
+            new AlertDialog.Builder(app).setTitle("Firmware catalog")
+                    .setItems(labels, (dialog, which) -> {
+                        if (which < rxja.size()) downloadRxJa(rxja.get(which));
+                        else downloadFirmware(upstream.get(which-rxja.size()));
+                    }).show();
         });
     }
 
+    private void downloadRxJa(Catalog.RxJaRelease release) {
+        runLocal("rxja-release-download", progress -> {
+            progress.publish(2, "Downloading RxJa v" + release.version + " firmware…");
+            byte[] fw = Catalog.download(release.firmwareUrl, progress, 2, 45, release.firmwareSha);
+            progress.publish(48, "Downloading matching Japanese data…");
+            byte[] ja = Catalog.download(release.jaUrl, progress, 48, 75, release.jaSha);
+            if (ja.length < 8 || ja[0] != 'J' || ja[1] != 'F' || ja[2] != '0' || ja[3] != '3'
+                    || UvProtocol.u16(ja, 6) != Radio.RXJA_JA_VERSION || ja.length > Radio.RXJA_JA_REGION_SIZE)
+                throw new Exception("The paired ja_res.bin is not a supported JF03 v3 resource image.");
+            FirmwarePackage parsed = FirmwarePackage.parse(fw);
+            if (parsed.error != null) throw new Exception(parsed.error);
+            parsed.requireImage();
+            return new Object[]{parsed, ja};
+        }, (value, error) -> {
+            if (error != null) { fileLabel.setTextColor(Ui.DANGER); fileLabel.setText("RxJa download failed: " + error.getMessage()); return; }
+            pack = (FirmwarePackage)value[0];
+            pairedJapaneseData = (byte[])value[1];
+            selectedRxJaVersion = release.version;
+            fileLabel.setTextColor(Ui.MUTED);
+            fileLabel.setText("UVK1-RxJa v" + release.version + " · firmware " + pack.image.length
+                    + " B · paired ja_res.bin " + pairedJapaneseData.length + " B (SHA-256 verified)");
+            finishProgress("Matching RxJa release downloaded", Ui.OK);
+        });
+    }
+
+    /**
+     * Download a regular upstream/community firmware entry.
+     * RxJa releases use downloadRxJa() because their Japanese resource image
+     * must be fetched and version-paired separately.
+     */
     private void downloadFirmware(Catalog.Entry entry) {
-        runLocal("catalog-download", progress -> Catalog.download(entry.url, progress, 0, 100),
-                (bytes, error) -> {
-                    if (error != null) {
-                        app.toast("Download failed: " + error.getMessage());
-                        return;
-                    }
-                    FirmwarePackage parsed = FirmwarePackage.parse(bytes);
-                    if (parsed.error != null) {
-                        fileLabel.setTextColor(Ui.DANGER);
-                        fileLabel.setText(parsed.error);
-                        return;
-                    }
-                    pack = parsed;
-                    fileLabel.setTextColor(Ui.MUTED);
-                    fileLabel.setText(entry.name + " · " + entry.label()
-                            + (parsed.assets != null ? " · assets " + parsed.assets.length + " B" : ""));
-                    finishProgress("Firmware downloaded", Ui.OK);
-                });
+        pairedJapaneseData = null;
+        selectedRxJaVersion = null;
+        runLocal("firmware-download", progress -> {
+            progress.publish(2, "Downloading " + entry.label() + "…");
+            byte[] bytes = Catalog.download(entry.url, progress, 2, 88, entry.sha256);
+            FirmwarePackage parsed = FirmwarePackage.parse(bytes);
+            if (parsed.error != null) throw new Exception(parsed.error);
+            parsed.requireImage();
+            return parsed;
+        }, (value, error) -> {
+            if (error != null) {
+                fileLabel.setTextColor(Ui.DANGER);
+                fileLabel.setText("Firmware download failed: " + error.getMessage());
+                finishProgress("Firmware download failed", Ui.DANGER);
+                return;
+            }
+            pack = (FirmwarePackage) value;
+            fileLabel.setTextColor(Ui.MUTED);
+            fileLabel.setText(entry.label() + " · image " + pack.image.length + " bytes"
+                    + (pack.assets != null
+                    ? " · assets " + pack.assets.length + " bytes (" + pack.buildId() + ")"
+                    : " · no asset pack"));
+            finishProgress("Firmware downloaded and validated", Ui.OK);
+        });
     }
 
     private void confirmFlash() {
@@ -149,10 +196,15 @@ final class FlashScreen extends ToolScreen {
         List<UsbDevice> devices = app.usb.devices();
         requestNext(devices, 0, () -> {
             final FirmwarePackage firmware = pack;
+            final byte[] japanese = pairedJapaneseData == null ? null : pairedJapaneseData.clone();
+            final String rxjaVersion = selectedRxJaVersion;
             runLocal("flash-firmware", progress -> {
                 progress.publish(1, "Looking for the bootloader…");
                 Radio.Bootloader boot = findBootloader(progress);
-                progress.publish(5, "Bootloader " + boot.version + " · handshake");
+                progress.publish(5, "Bootloader " + boot.version + " · compatibility check");
+                if (Catalog.compareVersions(boot.version, "7.00.07") < 0)
+                    throw new Exception("Incompatible bootloader " + boot.version + ". RxJa requires bootloader 7.00.07 or later.");
+                progress.publish(6, "Bootloader handshake…");
                 app.radio.bootloaderHandshake(boot.version);
 
                 progress.publish(8, "Writing the image…");
@@ -165,13 +217,24 @@ final class FlashScreen extends ToolScreen {
                     progress.publish(97, "Writing firmware assets…");
                     writeAssets(firmware, progress);
                 }
+                if (japanese != null) {
+                    progress.publish(97, "Checking RxJa Japanese-data support…");
+                    Radio.RxJaInfo info = app.radio.rxjaInfo(1800);
+                    if (info == null || !info.hasJapaneseData())
+                        throw new Exception("RxJa firmware started, but its Japanese-data protocol was not detected. Japanese data was not written.");
+                    app.radio.rxjaJapaneseHello(2000);
+                    progress.publish(98, "Writing matching ja_res.bin…");
+                    app.radio.uploadRxJaJapaneseData(japanese, progress);
+                }
                 return true;
             }, (value, error) -> {
                 if (error != null) {
                     finishProgress("Flashing failed: " + error.getMessage(), Ui.DANGER);
                     return;
                 }
-                finishProgress("Firmware installed. You can unplug the radio.", Ui.OK);
+                finishProgress(rxjaVersion != null
+                        ? "RxJa v" + rxjaVersion + " installed; paired Japanese data read-back verified. Restart the radio if needed."
+                        : "Firmware installed. You can unplug the radio.", Ui.OK);
             });
         });
     }

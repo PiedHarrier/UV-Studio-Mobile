@@ -125,7 +125,7 @@ final class Updates {
     private static void ask(final MainActivity app) {
         new AlertDialog.Builder(app)
                 .setTitle("Update to " + latestVersion + "?")
-                .setMessage("UV Studio Mobile " + latestVersion + " will be downloaded and "
+                .setMessage("RxJa Tools " + latestVersion + " will be downloaded and "
                         + "handed to the system installer. Back up nothing: your radio data "
                         + "and settings stay untouched.")
                 .setNegativeButton("Cancel", null)
@@ -198,7 +198,7 @@ final class Updates {
         } catch (Exception e) {
             app.runOnUiThread(() -> app.toast("Install failed: " + e.getClass().getSimpleName()
                     + ": " + e.getMessage()
-                    + "\nAllow \"Install unknown apps\" for UV Studio Mobile and try again."));
+                    + "\nAllow \"Install unknown apps\" for RxJa Tools and try again."));
         }
     }
 

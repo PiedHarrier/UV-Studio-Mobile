@@ -23,7 +23,7 @@ final class AboutScreen {
         LinearLayout column = Ui.column(app, 0);
         column.setPadding(Ui.dp(app, 16), Ui.dp(app, 14), Ui.dp(app, 16), Ui.dp(app, 26));
 
-        TextView heading = Ui.title(app, "UV Studio Mobile");
+        TextView heading = Ui.title(app, "RxJa Tools");
         column.addView(heading);
         TextView sub = Ui.body(app, "Native Android client");
         sub.setPadding(0, Ui.dp(app, 4), 0, Ui.dp(app, 12));
@@ -69,7 +69,7 @@ final class AboutScreen {
         column.addView(Ui.label(app, "NOTICE"));
         LinearLayout notice = Ui.card(app);
         notice.addView(Ui.body(app,
-                "UV Studio Mobile © 2026 Claudiu Panga (SmartReFleX). "
+                "RxJa Tools © 2026 Claudiu Panga (SmartReFleX). "
                 + "Licensed under the Apache License 2.0.\n\n"
                 + "Independent native Android client compatible with UV Studio by Armel "
                 + "FAUVEAU (F4HWN), licensed under the Apache License 2.0. The device "

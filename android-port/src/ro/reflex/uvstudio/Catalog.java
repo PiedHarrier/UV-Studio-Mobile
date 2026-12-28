@@ -89,6 +89,39 @@ final class Catalog {
 
     private Catalog() { }
 
+    static final class RxJaRelease {
+        final String version, tag, firmwareUrl, firmwareSha, jaUrl, jaSha;
+        final int firmwareSize, jaSize;
+        final boolean prerelease;
+        RxJaRelease(String version, String tag, String firmwareUrl, String firmwareSha,
+                    int firmwareSize, String jaUrl, String jaSha, int jaSize, boolean prerelease) {
+            this.version=version; this.tag=tag; this.firmwareUrl=firmwareUrl; this.firmwareSha=firmwareSha;
+            this.firmwareSize=firmwareSize; this.jaUrl=jaUrl; this.jaSha=jaSha; this.jaSize=jaSize; this.prerelease=prerelease;
+        }
+        String label() { return "RxJa v" + version + (prerelease ? " · prerelease" : "") + " · " + Math.round(firmwareSize/1024f) + " KB + Japanese data"; }
+    }
+
+    /** RxJa Tools release manifest: paired firmware and ja_res.bin with SHA-256. */
+    static List<RxJaRelease> rxjaReleases() throws Exception {
+        String base = "https://dosei.github.io/uvk1-japanese/tools/";
+        JSONObject root = new JSONObject(getText(base + "firmware/index.json"));
+        JSONArray releases = root.optJSONArray("releases");
+        List<RxJaRelease> out = new ArrayList<>();
+        if (releases == null) return out;
+        for (int i=0; i<releases.length(); i++) {
+            JSONObject r = releases.optJSONObject(i);
+            if (r == null) continue;
+            JSONObject fw = r.optJSONObject("firmware"), ja = r.optJSONObject("ja");
+            if (fw == null || ja == null) continue;
+            String fp=fw.optString("path", ""), jp=ja.optString("path", "");
+            if (fp.isEmpty() || jp.isEmpty()) continue;
+            out.add(new RxJaRelease(r.optString("version", ""), r.optString("tag", ""),
+                    base+fp, fw.optString("sha256", ""), fw.optInt("size", 0),
+                    base+jp, ja.optString("sha256", ""), ja.optInt("size", 0), r.optBoolean("prerelease", false)));
+        }
+        return out;
+    }
+
     /* ---------------------------- firmware ------------------------------- */
 
     static List<Entry> firmware() throws Exception {
@@ -209,6 +242,20 @@ final class Catalog {
         throw e != null ? e : new Exception("Community catalog unreachable");
     }
 
+    /** Set by the Apps screen once the radio has been probed. */
+    static volatile boolean appPool = false;
+
+    /** Newest variant ("legacy" = older header) the radio's layout can run. */
+    private static JSONObject variantFor(JSONObject item) {
+        JSONObject[] variants = {item, item.optJSONObject("legacy")};
+        for (JSONObject v : variants) {
+            if (v == null) continue;
+            int hdr = v.optInt("hdr", 1);
+            if (appPool ? v.optInt("api", 0) <= AppPool.API_LEVEL : hdr == 1) return v;
+        }
+        return null;
+    }
+
     private static List<Entry> communityFrom(String base) throws Exception {
         JSONObject root = new JSONObject(getText(base + "/apps.json", 8000, 12000));
         if (root.optInt("format", 0) != 1) {
@@ -220,14 +267,16 @@ final class Catalog {
 
         for (int i = 0; i < apps.length(); i++) {
             JSONObject item = apps.getJSONObject(i);
-            String file = item.optString("file", "");
-            String sha = item.optString("sha256", "").toLowerCase();
+            JSONObject variant = variantFor(item);
+            if (variant == null) continue;
+            String file = variant.optString("file", "");
+            String sha = variant.optString("sha256", "").toLowerCase();
             if (!file.matches("apps/[\\w.-]+/[\\w.-]+/[A-Za-z0-9]+\\.app")) continue;
             if (!sha.matches("[0-9a-f]{64}")) continue;
 
             String name = item.optString("name", item.optString("id", "app"));
-            String version = item.optString("version", "");
-            out.add(new Entry(file, version, name, item.optInt("size", 0),
+            String version = variant.optString("version", "");
+            out.add(new Entry(file, version, name, variant.optInt("size", 0),
                     base + "/" + file, sha, true,
                     item.optString("author", ""),
                     item.optString("description", ""),
