@@ -1,3 +1,5 @@
+RxJa ToolsをマージしUVSTUDIO4.0.0に対応させたものです
+
 # UV Studio Mobile — native Android client
 
 Independent native Android client **compatible with UV Studio** by
