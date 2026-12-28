@@ -101,25 +101,61 @@ final class Catalog {
         String label() { return "RxJa v" + version + (prerelease ? " · prerelease" : "") + " · " + Math.round(firmwareSize/1024f) + " KB + Japanese data"; }
     }
 
-    /** RxJa Tools release manifest: paired firmware and ja_res.bin with SHA-256. */
+    /**
+     * RxJa catalog: discover all published releases at runtime.
+     * New GitHub releases appear without requiring an Android app update.
+     * The Pages manifest is retained as a fallback.
+     */
     static List<RxJaRelease> rxjaReleases() throws Exception {
-        String base = "https://dosei.github.io/uvk1-japanese/tools/";
-        JSONObject root = new JSONObject(getText(base + "firmware/index.json"));
-        JSONArray releases = root.optJSONArray("releases");
+        // Firmware and Japanese resources are always taken from the same GitHub
+        // Release. Do not mix in the Pages mirror: it may publish independently.
+        String api = "https://api.github.com/repos/PiedHarrier/uvk1-japanese/releases?per_page=100";
+        JSONArray releases = getArray(api);
         List<RxJaRelease> out = new ArrayList<>();
-        if (releases == null) return out;
-        for (int i=0; i<releases.length(); i++) {
-            JSONObject r = releases.optJSONObject(i);
-            if (r == null) continue;
-            JSONObject fw = r.optJSONObject("firmware"), ja = r.optJSONObject("ja");
-            if (fw == null || ja == null) continue;
-            String fp=fw.optString("path", ""), jp=ja.optString("path", "");
-            if (fp.isEmpty() || jp.isEmpty()) continue;
-            out.add(new RxJaRelease(r.optString("version", ""), r.optString("tag", ""),
-                    base+fp, fw.optString("sha256", ""), fw.optInt("size", 0),
-                    base+jp, ja.optString("sha256", ""), ja.optInt("size", 0), r.optBoolean("prerelease", false)));
+        for (int i = 0; i < releases.length(); i++) {
+            JSONObject root = releases.optJSONObject(i);
+            if (root == null || root.optBoolean("draft", false)) continue;
+            String tag = root.optString("tag_name", "");
+            String version = rxjaVersion(tag);
+            if (version.isEmpty()) continue;
+            JSONArray assets = root.optJSONArray("assets");
+            if (assets == null) continue;
+            JSONObject firmware = null, japanese = null;
+            for (int j = 0; j < assets.length(); j++) {
+                JSONObject asset = assets.optJSONObject(j);
+                if (asset == null) continue;
+                String name = asset.optString("name", "").toLowerCase(java.util.Locale.ROOT);
+                if (name.equals("ja_res.bin")) japanese = asset;
+                if (name.equals("f4hwn.rxja.bin") || name.equals("f4hwn-rxja.bin")
+                        || (name.contains("rxja") && name.endsWith(".bin"))) firmware = asset;
+            }
+            // A release is selectable only when it contains both matching assets.
+            if (firmware == null || japanese == null) continue;
+            String fwUrl = firmware.optString("browser_download_url", "");
+            String jaUrl = japanese.optString("browser_download_url", "");
+            if (fwUrl.isEmpty() || jaUrl.isEmpty()) continue;
+            String fwSha = githubSha(firmware.optString("digest", ""));
+            String jaSha = githubSha(japanese.optString("digest", ""));
+            out.add(new RxJaRelease(version, tag, fwUrl, fwSha,
+                    firmware.optInt("size", 0), jaUrl, jaSha, japanese.optInt("size", 0),
+                    root.optBoolean("prerelease", false)));
         }
+        Collections.sort(out, (a, b) -> compareVersions(b.version, a.version));
         return out;
+    }
+
+    private static String rxjaVersion(String tag) {
+        if (tag == null) return "";
+        String version = tag.replaceFirst("(?i)^rxja[-_]?v", "");
+        return version.matches("\\d+(?:\\.\\d+)*") ? version : "";
+    }
+
+    private static String githubSha(String digest) {
+        if (digest != null && digest.startsWith("sha256:")) {
+            String value = digest.substring(7);
+            if (value.matches("(?i)[0-9a-f]{64}")) return value;
+        }
+        return null;
     }
 
     /* ---------------------------- firmware ------------------------------- */
